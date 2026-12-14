@@ -138,50 +138,92 @@ avatarBtn.addEventListener('click', () => {
   avatarInput.click();
 });
 
-avatarInput.addEventListener('change', () => {
+const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // Дозволяємо вибрати фото до 10 МБ для стиснення
+const MAX_UPLOAD_BYTES = 512 * 1024; // Ліміт уже стисненого файлу — 512 КБ
+
+function compressAvatarToWebP(file, size = 256, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+
+      // Обрізаємо по центру у квадрат, щоб обличчя чи картинка не сплющувались
+      const minSide = Math.min(img.width, img.height);
+      const sx = (img.width - minSide) / 2;
+      const sy = (img.height - minSide) / 2;
+
+      ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+      resolve(canvas.toDataURL('image/webp', quality));
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Не вдалося обробити зображення'));
+    };
+
+    img.src = objectUrl;
+  });
+}
+
+avatarBtn.addEventListener('click', () => {
+  avatarInput.click();
+});
+
+avatarInput.addEventListener('change', async () => {
   const file = avatarInput.files?.[0];
   if (!file) return;
 
-  if (file.size > 3 * 1024 * 1024) {
-    roomsError.textContent = 'Максимальний розмір аватарки — 3 МБ';
+  if (file.size > MAX_RAW_FILE_BYTES) {
+    roomsError.textContent = 'Вихідний файл занадто великий (максимум 10 МБ)';
     avatarInput.value = '';
     return;
   }
 
-  const reader = new FileReader();
-  reader.onload = async () => {
-    try {
-      const res = await fetch('/api/avatar', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`
-        },
-        body: JSON.stringify({ image: reader.result })
-      });
+  try {
+    const compressedDataUrl = await compressAvatarToWebP(file, 256, 0.85);
+    const approxBytes = Math.ceil((compressedDataUrl.length * 3) / 4);
 
-      const data = await res.json();
-      if (!res.ok) {
-        roomsError.textContent = data.error || 'Помилка завантаження аватарки';
-        return;
-      }
-
-      currentUser = data.user;
-      session.user = data.user;
-      sessionStorage.setItem('justchat_session', JSON.stringify(session));
-      updateProfileUI();
-      roomsError.textContent = '';
-
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'refresh_profile' }));
-      }
-    } catch {
-      roomsError.textContent = 'Не вдалося завантажити аватарку';
-    } finally {
-      avatarInput.value = '';
+    if (approxBytes > MAX_UPLOAD_BYTES) {
+      roomsError.textContent = 'Навіть після стиснення файл перевищує 512 КБ';
+      return;
     }
-  };
-  reader.readAsDataURL(file);
+
+    const res = await fetch('/api/avatar', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`
+      },
+      body: JSON.stringify({ image: compressedDataUrl })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      roomsError.textContent = data.error || 'Помилка завантаження аватарки';
+      return;
+    }
+
+    currentUser = data.user;
+    session.user = data.user;
+    sessionStorage.setItem('justchat_session', JSON.stringify(session));
+    updateProfileUI();
+    roomsError.textContent = '';
+
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'refresh_profile' }));
+    }
+  } catch (err) {
+    roomsError.textContent = err.message || 'Не вдалося завантажити аватарку';
+  } finally {
+    avatarInput.value = '';
+  }
 });
 
 logoutBtn.addEventListener('click', () => {
