@@ -24,6 +24,12 @@ tabRegister.addEventListener('click', () => {
   authError.textContent = '';
 });
 
+const params = new URLSearchParams(window.location.search);
+if (params.get('reason') === 'already_online') {
+  document.getElementById('auth-error').textContent =
+    'Цей акаунт уже активний в іншій вкладці або на іншому пристрої';
+}
+
 async function sendAuthRequest(url, payload, submitBtn) {
   authError.textContent = '';
   submitBtn.disabled = true;

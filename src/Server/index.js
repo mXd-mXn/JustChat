@@ -13,12 +13,10 @@ const AVATARS_DIR = path.join(process.cwd(), 'uploads', 'avatars');
 
 await fs.mkdir(AVATARS_DIR, { recursive: true });
 
-// Хешування паролів кімнат (RAM)
 function hashRoomPassword(password) {
   return crypto.createHash('sha256').update(password).digest('hex');
 }
 
-// Хешування паролів акаунтів (Disk)
 function hashAccountPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -36,7 +34,6 @@ function verifyAccountPassword(password, storedHash) {
   return crypto.timingSafeEqual(keyBuffer, derivedKey);
 }
 
-// Підписані токени сесії (витримують перезапуск сервера під час розробки)
 function createSessionToken(userId) {
   const payload = Buffer.from(
     JSON.stringify({ userId, exp: Date.now() + SESSION_TTL_MS })
@@ -87,27 +84,76 @@ function sendHttpJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
+const MAX_AVATAR_BYTES = 512 * 1024; // Максимум 512 КБ на одну аватарку
+const MAX_TOTAL_AVATARS_BYTES = 100 * 1024 * 1024; // Загальний ліміт папки — 100 МБ
+
 function readJsonBody(req, maxBytes = 1e5) {
   return new Promise((resolve, reject) => {
     let body = '';
+    let aborted = false;
+
     req.on('data', (chunk) => {
+      if (aborted) return;
       body += chunk;
       if (body.length > maxBytes) {
+        aborted = true;
+        req.destroy();
         reject(new Error('Занадто великий файл або запит'));
       }
     });
+
     req.on('end', () => {
+      if (aborted) return;
       try {
         resolve(body ? JSON.parse(body) : {});
       } catch {
         reject(new Error('Некоректний JSON'));
       }
     });
-    req.on('error', reject);
+
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
   });
 }
 
-// 1. HTTP-сервер
+async function getAvatarsStorageSize() {
+  try {
+    const files = await fs.readdir(AVATARS_DIR);
+    let total = 0;
+    for (const file of files) {
+      const stat = await fs.stat(path.join(AVATARS_DIR, file));
+      if (stat.isFile()) total += stat.size;
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+// Тимчасове блокування на час редіректу після /api/login (userId -> timestamp)
+const pendingLogins = new Map();
+
+function isUserOnline(userId) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.user?.id === userId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAccountBusy(userId) {
+  if (isUserOnline(userId)) return true;
+
+  const lockUntil = pendingLogins.get(userId);
+  if (lockUntil && lockUntil > Date.now()) {
+    return true;
+  }
+
+  pendingLogins.delete(userId);
+  return false;
+}
+
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const cleanUrl = parsedUrl.pathname;
@@ -147,7 +193,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Вхід за нікнеймом
   if (req.method === 'POST' && cleanUrl === '/api/login') {
     try {
       const body = await readJsonBody(req);
@@ -159,10 +204,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       const user = userRepo.getUserByUsername(username);
-      if (!user || !verifyAccountPassword(password, user.password_hash)) {
-        return sendHttpJson(res, 401, { error: 'Невірний нікнейм або пароль' });
-      }
+        if (!user || !verifyAccountPassword(password, user.password_hash)) {
+          return sendHttpJson(res, 401, { error: 'Невірний нікнейм або пароль' });
+        }
 
+        if (isAccountBusy(user.id)) {
+          return sendHttpJson(res, 409, {
+            error: 'Цей акаунт уже онлайн. Дочекайтеся виходу з активної сесії'
+          });
+        }
+        // Даємо браузеру 10 секунд на перехід у чат і відкриття WebSocket
+        pendingLogins.set(user.id, Date.now() + 10_000);
       const token = createSessionToken(user.id);
       return sendHttpJson(res, 200, { token, user: sanitizeUser(user) });
     } catch (err) {
@@ -178,8 +230,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      // Дозволяємо до ~4.5 МБ Base64 (~3 МБ зображення)
-      const body = await readJsonBody(req, 4.5 * 1024 * 1024);
+      // Base64 додає ~33% до розміру, тому беремо буфер із запасом до ~750 КБ
+      const body = await readJsonBody(req, Math.ceil(MAX_AVATAR_BYTES * 1.45));
       const imageData = String(body.image || '');
 
       const match = imageData.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
@@ -190,19 +242,24 @@ const server = http.createServer(async (req, res) => {
       const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
       const buffer = Buffer.from(match[2], 'base64');
 
-      if (buffer.length > 3 * 1024 * 1024) {
-        return sendHttpJson(res, 400, { error: 'Максимальний розмір аватарки — 3 МБ' });
+      if (buffer.length > MAX_AVATAR_BYTES) {
+        return sendHttpJson(res, 400, { error: 'Максимальний розмір аватарки — 512 КБ' });
+      }
+
+      // Видаляємо старий файл користувача перед перевіркою загальної квоти
+      if (user.avatar_path && user.avatar_path.startsWith('/uploads/avatars/')) {
+        const oldFile = path.join(AVATARS_DIR, path.basename(user.avatar_path));
+        await fs.unlink(oldFile).catch(() => {});
+      }
+
+      const usedStorage = await getAvatarsStorageSize();
+      if (usedStorage + buffer.length > MAX_TOTAL_AVATARS_BYTES) {
+        return sendHttpJson(res, 507, { error: 'Сховище аватарок на сервері заповнене' });
       }
 
       const fileName = `user-${user.id}-${Date.now()}.${ext}`;
       const fullPath = path.join(AVATARS_DIR, fileName);
       await fs.writeFile(fullPath, buffer);
-
-      // Видаляємо старий файл аватарки, щоб не засмічувати диск
-      if (user.avatar_path && user.avatar_path.startsWith('/uploads/avatars/')) {
-        const oldFile = path.join(AVATARS_DIR, path.basename(user.avatar_path));
-        await fs.unlink(oldFile).catch(() => {});
-      }
 
       const publicUrl = `/uploads/avatars/${fileName}`;
       userRepo.updateAvatar(user.id, publicUrl);
@@ -214,7 +271,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Роздача завантажених аватарок
   if (req.method === 'GET' && cleanUrl.startsWith('/uploads/avatars/')) {
     const requestedFile = path.basename(cleanUrl);
     const filePath = path.join(AVATARS_DIR, requestedFile);
@@ -269,7 +325,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// 2. WebSocket-сервер із перевіркою токена
 const wss = new WebSocketServer({ server });
 
 function sendJson(ws, payload) {
@@ -317,7 +372,7 @@ function leaveCurrentRoom(ws) {
 
   if (remainingUsers === 0) {
     roomRepo.deleteRoom(prevRoomId);
-    console.log(`🗑️ Кімната ${prevRoomId} видалена з RAM (0 учасників)`);
+    console.log(`Кімната ${prevRoomId} видалена з RAM (0 учасників)`);
   } else if (username) {
     broadcastToRoom(prevRoomId, {
       type: 'system',
@@ -338,8 +393,21 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
+  // Забороняємо друге активне WebSocket-з'єднання для того самого акаунта
+  if (isUserOnline(authenticatedUser.id)) {
+    ws.close(4002, 'Already online');
+    return;
+  }
+
+  pendingLogins.delete(authenticatedUser.id);
+
+  ws.isAlive = true;
   ws.roomId = null;
   ws.user = sanitizeUser(authenticatedUser);
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
 
   const initialRooms = roomRepo.getAllRooms().map((room) => ({
     ...room,
@@ -355,7 +423,6 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // Оновлення кешованого профілю в сокеті після зміни аватарки
     if (data.type === 'refresh_profile') {
       const freshUser = userRepo.getUserById(ws.user.id);
       if (freshUser) {
@@ -396,7 +463,6 @@ wss.on('connection', (ws, req) => {
 
       ws.roomId = room.id;
 
-      // Підтягуємо актуальні аватарки авторів для історії кімнати
       const history = roomRepo.getMessages(room.id).map((m) => ({
         sender: m.sender,
         text: m.text,
@@ -424,7 +490,6 @@ wss.on('connection', (ws, req) => {
       const text = String(data.text || '').trim();
       if (!text) return;
 
-      // Автор береться виключно із перевіреної сесії ws.user
       roomRepo.addMessage(ws.roomId, ws.user.username, text);
       broadcastToRoom(ws.roomId, {
         type: 'message',
@@ -439,12 +504,23 @@ wss.on('connection', (ws, req) => {
       leaveCurrentRoom(ws);
     }
   });
+// Перевірка активності з'єднань кожні 15 секунд
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      client.ping();
+    }
+  }, 15_000);
 
-  ws.on('close', () => {
-    leaveCurrentRoom(ws);
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
   });
 });
 
 server.listen(PORT, () => {
-  console.log(`🚀 Сервер запущено: http://localhost:${PORT}`);
+  console.log(`Сервер запущено: http://localhost:${PORT}`);
 });
