@@ -8,11 +8,30 @@ import { userRepo } from './accounts_db.js';
 
 const PORT = 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET || 'justchat-local-secret-change-in-prod';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 днів
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 const AVATARS_DIR = path.join(process.cwd(), 'uploads', 'avatars');
+const ROOM_UPLOADS_DIR = path.join(process.cwd(), 'uploads', 'rooms');
+
+const MAX_AVATAR_BYTES = 512 * 1024; // 512 КБ на аватарку
+const MAX_TOTAL_AVATARS_BYTES = 100 * 1024 * 1024; // 100 МБ на всі аватарки
+
+const MAX_MESSAGE_LENGTH = 2000; // Макс. 2000 символів у повідомленні
+const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024; // Макс. 10 МБ на фото/файл у чаті
+const MAX_TOTAL_ROOM_FILES_BYTES = 500 * 1024 * 1024; // 500 МБ загалом на тимчасові файли кімнат
+
+const RATE_LIMIT_MIN_INTERVAL_MS = 400; // Мінімум 400 мс між повідомленнями
+const RATE_LIMIT_WINDOW_MS = 5000; // Вікно 5 секунд
+const RATE_LIMIT_MAX_IN_WINDOW = 5; // Макс. 5 повідомлень за 5 секунд
+
+const INLINE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 await fs.mkdir(AVATARS_DIR, { recursive: true });
+// При перезапуску сервера RAM-база порожня, тож очищаємо залишки старих кімнат
+await fs.rm(ROOM_UPLOADS_DIR, { recursive: true, force: true });
+await fs.mkdir(ROOM_UPLOADS_DIR, { recursive: true });
 
+// Хешування паролів
 function hashRoomPassword(password) {
   return crypto.createHash('sha256').update(password).digest('hex');
 }
@@ -34,6 +53,7 @@ function verifyAccountPassword(password, storedHash) {
   return crypto.timingSafeEqual(keyBuffer, derivedKey);
 }
 
+// Токени сесій
 function createSessionToken(userId) {
   const payload = Buffer.from(
     JSON.stringify({ userId, exp: Date.now() + SESSION_TTL_MS })
@@ -66,8 +86,7 @@ function verifySessionToken(token) {
 function getAuthenticatedUserFromRequest(req) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  return verifySessionToken(token);
+  return verifySessionToken(authHeader.slice(7).trim());
 }
 
 function sanitizeUser(user) {
@@ -79,13 +98,36 @@ function sanitizeUser(user) {
   };
 }
 
+// Контроль активних сесій та частоти повідомлень
+const pendingLogins = new Map();
+const userRateLimits = new Map(); // userId -> { lastSentAt: number, timestamps: number[] }
+
+function checkRateLimit(userId) {
+  const now = Date.now();
+  let state = userRateLimits.get(userId);
+  if (!state) {
+    state = { lastSentAt: 0, timestamps: [] };
+    userRateLimits.set(userId, state);
+  }
+
+  if (now - state.lastSentAt < RATE_LIMIT_MIN_INTERVAL_MS) {
+    return false;
+  }
+
+  state.timestamps = state.timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (state.timestamps.length >= RATE_LIMIT_MAX_IN_WINDOW) {
+    return false;
+  }
+
+  state.lastSentAt = now;
+  state.timestamps.push(now);
+  return true;
+}
+
 function sendHttpJson(res, statusCode, payload) {
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(payload));
 }
-
-const MAX_AVATAR_BYTES = 512 * 1024; // Максимум 512 КБ на одну аватарку
-const MAX_TOTAL_AVATARS_BYTES = 100 * 1024 * 1024; // Загальний ліміт папки — 100 МБ
 
 function readJsonBody(req, maxBytes = 1e5) {
   return new Promise((resolve, reject) => {
@@ -117,43 +159,54 @@ function readJsonBody(req, maxBytes = 1e5) {
   });
 }
 
-async function getAvatarsStorageSize() {
+function readBinaryBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        aborted = true;
+        req.destroy();
+        reject(new Error(`Максимальний розмір файлу — ${Math.round(maxBytes / (1024 * 1024))} МБ`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+async function getDirectorySize(dirPath) {
   try {
-    const files = await fs.readdir(AVATARS_DIR);
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
     let total = 0;
-    for (const file of files) {
-      const stat = await fs.stat(path.join(AVATARS_DIR, file));
-      if (stat.isFile()) total += stat.size;
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        total += await getDirectorySize(fullPath);
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(fullPath);
+        total += stat.size;
+      }
     }
     return total;
   } catch {
     return 0;
   }
 }
-// Тимчасове блокування на час редіректу після /api/login (userId -> timestamp)
-const pendingLogins = new Map();
 
-function isUserOnline(userId) {
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN && client.user?.id === userId) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isAccountBusy(userId) {
-  if (isUserOnline(userId)) return true;
-
-  const lockUntil = pendingLogins.get(userId);
-  if (lockUntil && lockUntil > Date.now()) {
-    return true;
-  }
-
-  pendingLogins.delete(userId);
-  return false;
-}
-
+// 1. HTTP-сервер
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const cleanUrl = parsedUrl.pathname;
@@ -180,6 +233,7 @@ const server = http.createServer(async (req, res) => {
       userRepo.createUser(username, email, passwordHash);
 
       const createdUser = userRepo.getUserByEmail(email);
+      pendingLogins.set(createdUser.id, Date.now() + 10_000);
       const token = createSessionToken(createdUser.id);
       return sendHttpJson(res, 201, { token, user: sanitizeUser(createdUser) });
     } catch (err) {
@@ -193,6 +247,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Вхід за нікнеймом
   if (req.method === 'POST' && cleanUrl === '/api/login') {
     try {
       const body = await readJsonBody(req);
@@ -204,17 +259,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       const user = userRepo.getUserByUsername(username);
-        if (!user || !verifyAccountPassword(password, user.password_hash)) {
-          return sendHttpJson(res, 401, { error: 'Невірний нікнейм або пароль' });
-        }
+      if (!user || !verifyAccountPassword(password, user.password_hash)) {
+        return sendHttpJson(res, 401, { error: 'Невірний нікнейм або пароль' });
+      }
 
-        if (isAccountBusy(user.id)) {
-          return sendHttpJson(res, 409, {
-            error: 'Цей акаунт уже онлайн. Дочекайтеся виходу з активної сесії'
-          });
-        }
-        // Даємо браузеру 10 секунд на перехід у чат і відкриття WebSocket
-        pendingLogins.set(user.id, Date.now() + 10_000);
+      if (isAccountBusy(user.id)) {
+        return sendHttpJson(res, 409, {
+          error: 'Цей акаунт уже онлайн. Дочекайтеся виходу з активної сесії'
+        });
+      }
+
+      pendingLogins.set(user.id, Date.now() + 10_000);
       const token = createSessionToken(user.id);
       return sendHttpJson(res, 200, { token, user: sanitizeUser(user) });
     } catch (err) {
@@ -222,7 +277,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Завантаження аватарки (тільки для авторизованих)
+  // Завантаження аватарки
   if (req.method === 'POST' && cleanUrl === '/api/avatar') {
     const user = getAuthenticatedUserFromRequest(req);
     if (!user) {
@@ -230,7 +285,6 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      // Base64 додає ~33% до розміру, тому беремо буфер із запасом до ~750 КБ
       const body = await readJsonBody(req, Math.ceil(MAX_AVATAR_BYTES * 1.45));
       const imageData = String(body.image || '');
 
@@ -246,20 +300,18 @@ const server = http.createServer(async (req, res) => {
         return sendHttpJson(res, 400, { error: 'Максимальний розмір аватарки — 512 КБ' });
       }
 
-      // Видаляємо старий файл користувача перед перевіркою загальної квоти
       if (user.avatar_path && user.avatar_path.startsWith('/uploads/avatars/')) {
         const oldFile = path.join(AVATARS_DIR, path.basename(user.avatar_path));
         await fs.unlink(oldFile).catch(() => {});
       }
 
-      const usedStorage = await getAvatarsStorageSize();
+      const usedStorage = await getDirectorySize(AVATARS_DIR);
       if (usedStorage + buffer.length > MAX_TOTAL_AVATARS_BYTES) {
         return sendHttpJson(res, 507, { error: 'Сховище аватарок на сервері заповнене' });
       }
 
       const fileName = `user-${user.id}-${Date.now()}.${ext}`;
-      const fullPath = path.join(AVATARS_DIR, fileName);
-      await fs.writeFile(fullPath, buffer);
+      await fs.writeFile(path.join(AVATARS_DIR, fileName), buffer);
 
       const publicUrl = `/uploads/avatars/${fileName}`;
       userRepo.updateAvatar(user.id, publicUrl);
@@ -271,6 +323,84 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Завантаження фото або файлу в активну кімнату
+  if (req.method === 'POST' && cleanUrl === '/api/upload') {
+    const user = getAuthenticatedUserFromRequest(req);
+    if (!user) {
+      return sendHttpJson(res, 401, { error: 'Сесія недійсна. Увійди знову' });
+    }
+
+    const roomId = String(req.headers['x-room-id'] || '').trim();
+    if (!roomId || !isUserInRoom(user.id, roomId) || !roomRepo.getRoom(roomId)) {
+      return sendHttpJson(res, 403, { error: 'Ти не перебуваєш у цій кімнаті' });
+    }
+
+    if (!checkRateLimit(user.id)) {
+      return sendHttpJson(res, 429, { error: 'Занадто швидко! Зачекай кілька секунд перед наступним файлом' });
+    }
+
+    let rawName = 'file';
+    try {
+      rawName = decodeURIComponent(String(req.headers['x-file-name'] || 'file'));
+    } catch {
+      rawName = 'file';
+    }
+    const displayName = path.basename(rawName).slice(0, 120) || 'file';
+    const ext = path.extname(displayName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 12);
+    const mimeHeader = String(req.headers['x-file-type'] || '').toLowerCase();
+
+    try {
+      const buffer = await readBinaryBody(req, MAX_CHAT_FILE_BYTES);
+      if (buffer.length === 0) {
+        return sendHttpJson(res, 400, { error: 'Порожній файл не можна надіслати' });
+      }
+
+      const usedRoomStorage = await getDirectorySize(ROOM_UPLOADS_DIR);
+      if (usedRoomStorage + buffer.length > MAX_TOTAL_ROOM_FILES_BYTES) {
+        return sendHttpJson(res, 507, { error: 'Тимчасове сховище файлів на сервері заповнене' });
+      }
+
+      const roomFolder = path.join(ROOM_UPLOADS_DIR, roomId);
+      await fs.mkdir(roomFolder, { recursive: true });
+
+      const storedFileName = `${crypto.randomBytes(8).toString('hex')}${ext}`;
+      await fs.writeFile(path.join(roomFolder, storedFileName), buffer);
+
+      const isInlineImage =
+        INLINE_IMAGE_EXTS.has(ext) &&
+        mimeHeader.startsWith('image/') &&
+        !mimeHeader.includes('svg');
+
+      const msgType = isInlineImage ? 'image' : 'file';
+      const fileUrl = `/uploads/rooms/${roomId}/${storedFileName}?name=${encodeURIComponent(displayName)}`;
+
+      roomRepo.addMessage(roomId, {
+        sender: user.username,
+        text: '',
+        msgType,
+        fileUrl,
+        fileName: displayName,
+        fileSize: buffer.length
+      });
+
+      broadcastToRoom(roomId, {
+        type: 'message',
+        msgType,
+        sender: user.username,
+        avatar: user.avatar_path,
+        text: '',
+        fileUrl,
+        fileName: displayName,
+        fileSize: buffer.length
+      });
+
+      return sendHttpJson(res, 200, { ok: true });
+    } catch (err) {
+      return sendHttpJson(res, 400, { error: err.message || 'Не вдалося завантажити файл' });
+    }
+  }
+
+  // Роздача аватарок
   if (req.method === 'GET' && cleanUrl.startsWith('/uploads/avatars/')) {
     const requestedFile = path.basename(cleanUrl);
     const filePath = path.join(AVATARS_DIR, requestedFile);
@@ -284,6 +414,7 @@ const server = http.createServer(async (req, res) => {
 
       res.writeHead(200, {
         'Content-Type': contentType,
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'public, max-age=86400'
       });
       res.end(data);
@@ -291,6 +422,58 @@ const server = http.createServer(async (req, res) => {
     } catch {
       res.writeHead(404);
       res.end('Avatar not found');
+      return;
+    }
+  }
+
+  // Роздача тимчасових фото та файлів кімнат
+  if (req.method === 'GET' && cleanUrl.startsWith('/uploads/rooms/')) {
+    const parts = cleanUrl.split('/').filter(Boolean); // ['uploads', 'rooms', roomId, fileName]
+    if (parts.length !== 4) {
+      res.writeHead(400);
+      res.end('Bad request');
+      return;
+    }
+
+    const roomId = parts[2];
+    const fileName = path.basename(parts[3]);
+    if (!/^room-[a-f0-9]+$/.test(roomId)) {
+      res.writeHead(403);
+      res.end('Access denied');
+      return;
+    }
+
+    const filePath = path.join(ROOM_UPLOADS_DIR, roomId, fileName);
+    try {
+      const data = await fs.readFile(filePath);
+      const ext = path.extname(fileName).toLowerCase();
+
+      if (INLINE_IMAGE_EXTS.has(ext)) {
+        let contentType = 'image/jpeg';
+        if (ext === '.png') contentType = 'image/png';
+        if (ext === '.webp') contentType = 'image/webp';
+        if (ext === '.gif') contentType = 'image/gif';
+
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=3600'
+        });
+        res.end(data);
+        return;
+      }
+
+      const downloadName = parsedUrl.searchParams.get('name') || fileName;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+        'X-Content-Type-Options': 'nosniff'
+      });
+      res.end(data);
+      return;
+    } catch {
+      res.writeHead(404);
+      res.end('File not found');
       return;
     }
   }
@@ -325,7 +508,38 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// 2. WebSocket-сервер
 const wss = new WebSocketServer({ server });
+
+function isUserOnline(userId) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.user?.id === userId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isUserInRoom(userId, roomId) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.user?.id === userId && client.roomId === roomId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAccountBusy(userId) {
+  if (isUserOnline(userId)) return true;
+
+  const lockUntil = pendingLogins.get(userId);
+  if (lockUntil && lockUntil > Date.now()) {
+    return true;
+  }
+
+  pendingLogins.delete(userId);
+  return false;
+}
 
 function sendJson(ws, payload) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -372,7 +586,8 @@ function leaveCurrentRoom(ws) {
 
   if (remainingUsers === 0) {
     roomRepo.deleteRoom(prevRoomId);
-    console.log(`Кімната ${prevRoomId} видалена з RAM (0 учасників)`);
+    fs.rm(path.join(ROOM_UPLOADS_DIR, prevRoomId), { recursive: true, force: true }).catch(() => {});
+    console.log(`🗑️ Кімната ${prevRoomId} та її файли видалені з RAM/диску (0 учасників)`);
   } else if (username) {
     broadcastToRoom(prevRoomId, {
       type: 'system',
@@ -393,7 +608,6 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  // Забороняємо друге активне WebSocket-з'єднання для того самого акаунта
   if (isUserOnline(authenticatedUser.id)) {
     ws.close(4002, 'Already online');
     return;
@@ -432,7 +646,7 @@ wss.on('connection', (ws, req) => {
     }
 
     if (data.type === 'create_room') {
-      const name = String(data.name || '').trim();
+      const name = String(data.name || '').trim().slice(0, 48);
       if (!name) return;
 
       const id = `room-${crypto.randomBytes(4).toString('hex')}`;
@@ -466,6 +680,10 @@ wss.on('connection', (ws, req) => {
       const history = roomRepo.getMessages(room.id).map((m) => ({
         sender: m.sender,
         text: m.text,
+        msgType: m.msg_type,
+        fileUrl: m.file_url,
+        fileName: m.file_name,
+        fileSize: m.file_size,
         created_at: m.created_at,
         avatar: userRepo.getUserByUsername(m.sender)?.avatar_path || null
       }));
@@ -487,12 +705,37 @@ wss.on('connection', (ws, req) => {
 
     if (data.type === 'message') {
       if (!ws.roomId || !ws.user) return;
+
       const text = String(data.text || '').trim();
       if (!text) return;
 
-      roomRepo.addMessage(ws.roomId, ws.user.username, text);
+      if (text.length > MAX_MESSAGE_LENGTH) {
+        sendJson(ws, {
+          type: 'error',
+          scope: 'chat',
+          text: `Повідомлення занадто довге (максимум ${MAX_MESSAGE_LENGTH} символів)`
+        });
+        return;
+      }
+
+      if (!checkRateLimit(ws.user.id)) {
+        sendJson(ws, {
+          type: 'error',
+          scope: 'chat',
+          text: 'Занадто швидко! Зачекай трохи перед наступним повідомленням'
+        });
+        return;
+      }
+
+      roomRepo.addMessage(ws.roomId, {
+        sender: ws.user.username,
+        text,
+        msgType: 'text'
+      });
+
       broadcastToRoom(ws.roomId, {
         type: 'message',
+        msgType: 'text',
         sender: ws.user.username,
         avatar: ws.user.avatar_path,
         text
@@ -504,21 +747,29 @@ wss.on('connection', (ws, req) => {
       leaveCurrentRoom(ws);
     }
   });
-// Перевірка активності з'єднань кожні 15 секунд
-  const heartbeatInterval = setInterval(() => {
-    for (const client of wss.clients) {
-      if (client.isAlive === false) {
-        client.terminate();
-        continue;
-      }
-      client.isAlive = false;
-      client.ping();
-    }
-  }, 15_000);
 
-  wss.on('close', () => {
-    clearInterval(heartbeatInterval);
+  ws.on('close', () => {
+    if (ws.user?.id) {
+      pendingLogins.delete(ws.user.id);
+      userRateLimits.delete(ws.user.id);
+    }
+    leaveCurrentRoom(ws);
   });
+});
+
+const heartbeatInterval = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.isAlive === false) {
+      client.terminate();
+      continue;
+    }
+    client.isAlive = false;
+    client.ping();
+  }
+}, 15_000);
+
+wss.on('close', () => {
+  clearInterval(heartbeatInterval);
 });
 
 server.listen(PORT, () => {

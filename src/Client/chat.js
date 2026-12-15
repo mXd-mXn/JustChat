@@ -41,6 +41,12 @@ const leaveRoomBtn = document.getElementById('leave-room-btn');
 const messagesBox = document.getElementById('messages-box');
 const messageForm = document.getElementById('message-form');
 const messageInput = document.getElementById('message-input');
+const attachFileBtn = document.getElementById('attach-file-btn');
+const chatFileInput = document.getElementById('chat-file-input');
+const chatError = document.getElementById('chat-error');
+
+const MAX_MESSAGE_LENGTH = 2000;
+const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 МБ
 
 function renderAvatarContent(container, username, avatarUrl) {
   container.innerHTML = '';
@@ -64,8 +70,25 @@ updateProfileUI();
 let rooms = [];
 let pendingRoom = null;
 let activeRoom = null;
+let errorClearTimer = null;
 
-// Підключаємо WebSocket із токеном сесії
+function showChatError(text) {
+  chatError.textContent = text;
+  clearTimeout(errorClearTimer);
+  if (text) {
+    errorClearTimer = setTimeout(() => {
+      chatError.textContent = '';
+    }, 4000);
+  }
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+}
+
+// WebSocket
 const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const ws = new WebSocket(`${protocol}//${window.location.host}?token=${encodeURIComponent(session.token)}`);
 
@@ -77,6 +100,11 @@ ws.addEventListener('close', (event) => {
   if (event.code === 4001) {
     sessionStorage.removeItem('justchat_session');
     window.location.href = '/auth.html';
+    return;
+  }
+  if (event.code === 4002) {
+    sessionStorage.removeItem('justchat_session');
+    window.location.href = '/auth.html?reason=already_online';
     return;
   }
   statusBadge.textContent = 'Відключено';
@@ -103,6 +131,7 @@ ws.addEventListener('message', (event) => {
     activeRoom = data.room;
     pendingRoom = null;
     roomsError.textContent = '';
+    showChatError('');
     roomPasswordModal.classList.add('hidden');
 
     roomsScreen.classList.add('hidden');
@@ -111,7 +140,7 @@ ws.addEventListener('message', (event) => {
     messagesBox.innerHTML = '';
 
     if (Array.isArray(data.history)) {
-      data.history.forEach((m) => addChatMessage(m.sender, m.text, m.avatar));
+      data.history.forEach((m) => addChatMessage(m));
     }
 
     messageInput.focus();
@@ -119,7 +148,7 @@ ws.addEventListener('message', (event) => {
   }
 
   if (data.type === 'message') {
-    addChatMessage(data.sender, data.text, data.avatar);
+    addChatMessage(data);
     return;
   }
 
@@ -129,17 +158,17 @@ ws.addEventListener('message', (event) => {
   }
 
   if (data.type === 'error') {
-    roomsError.textContent = data.text || 'Сталася помилка';
+    if (data.scope === 'chat' && activeRoom) {
+      showChatError(data.text || 'Помилка відправки');
+    } else {
+      roomsError.textContent = data.text || 'Сталася помилка';
+    }
   }
 });
 
-// Завантаження аватарки при кліку на іконку профілю
-avatarBtn.addEventListener('click', () => {
-  avatarInput.click();
-});
-
-const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // Дозволяємо вибрати фото до 10 МБ для стиснення
-const MAX_UPLOAD_BYTES = 512 * 1024; // Ліміт уже стисненого файлу — 512 КБ
+// Аватарка профілю
+const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 512 * 1024;
 
 function compressAvatarToWebP(file, size = 256, quality = 0.85) {
   return new Promise((resolve, reject) => {
@@ -154,7 +183,6 @@ function compressAvatarToWebP(file, size = 256, quality = 0.85) {
       canvas.height = size;
       const ctx = canvas.getContext('2d');
 
-      // Обрізаємо по центру у квадрат, щоб обличчя чи картинка не сплющувались
       const minSide = Math.min(img.width, img.height);
       const sx = (img.width - minSide) / 2;
       const sy = (img.height - minSide) / 2;
@@ -232,7 +260,7 @@ logoutBtn.addEventListener('click', () => {
   window.location.href = '/auth.html';
 });
 
-// Створення кімнати
+// Кімнати
 toggleCreateRoomBtn.addEventListener('click', () => {
   createRoomForm.classList.toggle('hidden');
   newRoomNameInput.focus();
@@ -280,7 +308,6 @@ createRoomForm.addEventListener('submit', (e) => {
   createRoomForm.classList.add('hidden');
 });
 
-// Відображення списку кімнат
 function renderRooms() {
   roomsListEl.innerHTML = '';
 
@@ -348,7 +375,7 @@ function requestJoinRoom(roomId, password) {
   );
 }
 
-// Повідомлення в чаті
+// Відображення повідомлень (текст / фото / файл)
 function addSystemMessage(text) {
   const el = document.createElement('div');
   el.className = 'msg-system';
@@ -357,44 +384,170 @@ function addSystemMessage(text) {
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
-function addChatMessage(sender, text, avatar = null) {
+function addChatMessage(msg) {
   const el = document.createElement('div');
   el.className = 'msg';
 
   const avatarEl = document.createElement('div');
   avatarEl.className = 'msg-avatar';
-  renderAvatarContent(avatarEl, sender, avatar);
+  renderAvatarContent(avatarEl, msg.sender, msg.avatar || null);
 
   const contentEl = document.createElement('div');
   contentEl.className = 'msg-content';
 
   const meta = document.createElement('div');
   meta.className = 'msg-meta';
-  meta.textContent = `${sender} • ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  meta.textContent = `${msg.sender} • ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 
-  const body = document.createElement('div');
-  body.textContent = text;
+  contentEl.appendChild(meta);
 
-  contentEl.append(meta, body);
+  if (msg.msgType === 'image' && msg.fileUrl) {
+    const img = document.createElement('img');
+    img.className = 'msg-image';
+    img.src = msg.fileUrl;
+    img.alt = msg.fileName || 'Зображення';
+    img.loading = 'lazy';
+    img.addEventListener('load', () => {
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+    });
+    img.addEventListener('click', () => {
+      window.open(msg.fileUrl, '_blank', 'noopener');
+    });
+    contentEl.appendChild(img);
+  } else if (msg.msgType === 'file' && msg.fileUrl) {
+    const link = document.createElement('a');
+    link.className = 'msg-file';
+    link.href = msg.fileUrl;
+    link.download = msg.fileName || 'file';
+
+    const icon = document.createElement('span');
+    icon.textContent = '📄';
+
+    const info = document.createElement('div');
+    info.className = 'msg-file-info';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'msg-file-name';
+    nameEl.textContent = msg.fileName || 'Файл';
+
+    const sizeEl = document.createElement('span');
+    sizeEl.className = 'msg-file-size';
+    sizeEl.textContent = formatFileSize(msg.fileSize);
+
+    info.append(nameEl, sizeEl);
+    link.append(icon, info);
+    contentEl.appendChild(link);
+  } else {
+    const body = document.createElement('div');
+    body.textContent = msg.text || '';
+    contentEl.appendChild(body);
+  }
+
   el.append(avatarEl, contentEl);
   messagesBox.appendChild(el);
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
+// Відправка текстового повідомлення
 messageForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = messageInput.value.trim();
   if (!text || ws.readyState !== WebSocket.OPEN || !activeRoom) return;
 
+  if (text.length > MAX_MESSAGE_LENGTH) {
+    showChatError(`Повідомлення занадто довге (макс. ${MAX_MESSAGE_LENGTH} символів)`);
+    return;
+  }
+
   ws.send(
     JSON.stringify({
       type: 'message',
       text
-    })  
+    })
   );
 
   messageInput.value = '';
   messageInput.focus();
+});
+
+// Завантаження фото або файлу в чат
+async function uploadChatFile(file) {
+  if (!file || !activeRoom) return;
+
+  if (file.size > MAX_CHAT_FILE_BYTES) {
+    showChatError('Максимальний розмір файлу — 10 МБ');
+    return;
+  }
+
+  attachFileBtn.disabled = true;
+  showChatError('');
+
+  try {
+    const res = await fetch('/api/upload', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Room-Id': activeRoom.id,
+        'X-File-Name': encodeURIComponent(file.name || 'file'),
+        'X-File-Type': file.type || 'application/octet-stream'
+      },
+      body: file
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      showChatError(data.error || 'Не вдалося надіслати файл');
+    }
+  } catch {
+    showChatError('Помилка з’єднання при відправці файлу');
+  } finally {
+    attachFileBtn.disabled = false;
+  }
+}
+
+attachFileBtn.addEventListener('click', () => {
+  chatFileInput.click();
+});
+
+chatFileInput.addEventListener('change', async () => {
+  const file = chatFileInput.files?.[0];
+  chatFileInput.value = '';
+  if (file) await uploadChatFile(file);
+});
+
+// Перетягування файлів (Drag & Drop) у вікно чату
+messagesBox.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  messagesBox.classList.add('drag-over');
+});
+
+messagesBox.addEventListener('dragleave', () => {
+  messagesBox.classList.remove('drag-over');
+});
+
+messagesBox.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  messagesBox.classList.remove('drag-over');
+  const file = e.dataTransfer?.files?.[0];
+  if (file) await uploadChatFile(file);
+});
+
+// Вставка скріншотів із буфера обміну (Ctrl+V)
+messageInput.addEventListener('paste', async (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        await uploadChatFile(file);
+        break;
+      }
+    }
+  }
 });
 
 leaveRoomBtn.addEventListener('click', () => {
@@ -402,6 +555,7 @@ leaveRoomBtn.addEventListener('click', () => {
     ws.send(JSON.stringify({ type: 'leave_room' }));
   }
   activeRoom = null;
+  showChatError('');
   chatScreen.classList.add('hidden');
   roomsScreen.classList.remove('hidden');
 });
