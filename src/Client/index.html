@@ -79,9 +79,18 @@
       <div id="messages-box" class="messages"></div>
 
       <form id="message-form" class="message-form">
-        <input type="text" id="message-input" placeholder="Напиши повідомлення..." autocomplete="off" required />
+        <input
+          type="text"
+          id="message-input"
+          maxlength="500"
+          placeholder="Напиши повідомлення або перетягни файл сюди..."
+          autocomplete="off"
+        />
+        <button type="button" id="attach-file-btn" class="secondary attach-btn" title="Надіслати фото або файл (до 10 МБ)">📎</button>
+        <input type="file" id="chat-file-input" class="hidden" />
         <button type="submit">Надіслати</button>
       </form>
+      <p id="chat-error" class="error"></p>
     </section>
   </div>
 

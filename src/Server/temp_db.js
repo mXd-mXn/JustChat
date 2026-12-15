@@ -15,7 +15,11 @@ memoryDb.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id TEXT NOT NULL,
     sender TEXT NOT NULL,
-    text TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    msg_type TEXT NOT NULL DEFAULT 'text',
+    file_url TEXT DEFAULT NULL,
+    file_name TEXT DEFAULT NULL,
+    file_size INTEGER DEFAULT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
   );
@@ -50,16 +54,18 @@ export const roomRepo = {
     stmt.run(id);
   },
 
-  addMessage(roomId, sender, text) {
+  addMessage(roomId, { sender, text = '', msgType = 'text', fileUrl = null, fileName = null, fileSize = null }) {
     const stmt = memoryDb.prepare(
-      'INSERT INTO messages (room_id, sender, text, created_at) VALUES (?, ?, ?, ?)'
+      `INSERT INTO messages (room_id, sender, text, msg_type, file_url, file_name, file_size, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    stmt.run(roomId, sender, text, Date.now());
+    stmt.run(roomId, sender, text, msgType, fileUrl, fileName, fileSize, Date.now());
   },
 
   getMessages(roomId) {
     const stmt = memoryDb.prepare(
-      'SELECT sender, text, created_at FROM messages WHERE room_id = ? ORDER BY created_at ASC'
+      `SELECT sender, text, msg_type, file_url, file_name, file_size, created_at
+       FROM messages WHERE room_id = ? ORDER BY created_at ASC`
     );
     return stmt.all(roomId);
   }
