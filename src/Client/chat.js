@@ -45,7 +45,6 @@ const attachFileBtn = document.getElementById('attach-file-btn');
 const chatFileInput = document.getElementById('chat-file-input');
 const chatError = document.getElementById('chat-error');
 
-const MAX_MESSAGE_LENGTH = 2000;
 const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 МБ
 
 function renderAvatarContent(container, username, avatarUrl) {

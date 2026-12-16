@@ -510,6 +510,16 @@ const server = http.createServer(async (req, res) => {
 
 // 2. WebSocket-сервер
 const wss = new WebSocketServer({ server });
+const roomBans = new Map(); // roomId -> Set<userId>
+
+function isUserOnline(userId) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.user?.id === userId) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isUserOnline(userId) {
   for (const client of wss.clients) {
