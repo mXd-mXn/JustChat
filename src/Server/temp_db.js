@@ -7,6 +7,7 @@ memoryDb.exec(`
   CREATE TABLE IF NOT EXISTS rooms (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    creator_id INTEGER NOT NULL,
     password_hash TEXT,
     created_at INTEGER NOT NULL
   );
@@ -26,15 +27,15 @@ memoryDb.exec(`
 `);
 
 export const roomRepo = {
-  createRoom(id, name, passwordHash = null) {
+  createRoom(id, name, creatorId, passwordHash = null) {
     const stmt = memoryDb.prepare(
-      'INSERT INTO rooms (id, name, password_hash, created_at) VALUES (?, ?, ?, ?)'
+      'INSERT INTO rooms (id, name, creator_id, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
     );
-    stmt.run(id, name, passwordHash, Date.now());
+    stmt.run(id, name, creatorId, passwordHash, Date.now());
   },
 
   getRoom(id) {
-    const stmt = memoryDb.prepare('SELECT id, name, password_hash FROM rooms WHERE id = ?');
+    const stmt = memoryDb.prepare('SELECT id, name, creator_id, password_hash FROM rooms WHERE id = ?');
     return stmt.get(id);
   },
 

@@ -45,7 +45,11 @@ const attachFileBtn = document.getElementById('attach-file-btn');
 const chatFileInput = document.getElementById('chat-file-input');
 const chatError = document.getElementById('chat-error');
 
-const MAX_MESSAGE_LENGTH = 2000;
+const adminBadge = document.getElementById('admin-badge');
+const destroyRoomBtn = document.getElementById('destroy-room-btn');
+const roomParticipantsEl = document.getElementById('room-participants');
+
+const MAX_MESSAGE_LENGTH = 500;
 const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024; // 10 МБ
 
 function renderAvatarContent(container, username, avatarUrl) {
@@ -70,6 +74,7 @@ updateProfileUI();
 let rooms = [];
 let pendingRoom = null;
 let activeRoom = null;
+let isRoomAdmin = false;
 let errorClearTimer = null;
 
 function showChatError(text) {
@@ -129,15 +134,20 @@ ws.addEventListener('message', (event) => {
 
   if (data.type === 'joined_room') {
     activeRoom = data.room;
+    isRoomAdmin = Boolean(data.room.isAdmin);
     pendingRoom = null;
     roomsError.textContent = '';
     showChatError('');
     roomPasswordModal.classList.add('hidden');
 
+    adminBadge.classList.toggle('hidden', !isRoomAdmin);
+    destroyRoomBtn.classList.toggle('hidden', !isRoomAdmin);
+
     roomsScreen.classList.add('hidden');
     chatScreen.classList.remove('hidden');
     currentRoomTitle.textContent = data.room.name;
     messagesBox.innerHTML = '';
+    roomParticipantsEl.innerHTML = '';
 
     if (Array.isArray(data.history)) {
       data.history.forEach((m) => addChatMessage(m));
@@ -146,6 +156,22 @@ ws.addEventListener('message', (event) => {
     messageInput.focus();
     return;
   }
+
+  if (data.type === 'room_users') {
+    renderParticipants(data.users || []);
+    return;
+  }
+
+  if (data.type === 'kicked' || data.type === 'room_destroyed') {
+    activeRoom = null;
+    isRoomAdmin = false;
+    showChatError('');
+    chatScreen.classList.add('hidden');
+    roomsScreen.classList.remove('hidden');
+    roomsError.textContent = data.text || 'Тебе видалено з кімнати';
+    return;
+  }
+
 
   if (data.type === 'message') {
     addChatMessage(data);
@@ -374,6 +400,44 @@ function requestJoinRoom(roomId, password) {
     })
   );
 }
+
+function renderParticipants(users) {
+  roomParticipantsEl.innerHTML = '';
+
+  users.forEach((u) => {
+    const chip = document.createElement('div');
+    chip.className = 'participant-chip';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = u.id === currentUser.id ? `@${u.username} (ви)` : `@${u.username}`;
+    chip.appendChild(nameSpan);
+
+    if (isRoomAdmin && u.id !== currentUser.id) {
+      const kickBtn = document.createElement('button');
+      kickBtn.type = 'button';
+      kickBtn.className = 'kick-btn';
+      kickBtn.textContent = 'Вигнати';
+      kickBtn.addEventListener('click', () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'kick_user', targetUserId: u.id }));
+        }
+      });
+      chip.appendChild(kickBtn);
+    }
+
+    roomParticipantsEl.appendChild(chip);
+  });
+}
+
+destroyRoomBtn.addEventListener('click', () => {
+  if (!isRoomAdmin || !activeRoom) return;
+  if (!confirm('Екстрено видалити кімнату, всю історію та файли для всіх учасників?')) {
+    return;
+  }
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'destroy_room' }));
+  }
+});
 
 // Відображення повідомлень (текст / фото / файл)
 function addSystemMessage(text) {
