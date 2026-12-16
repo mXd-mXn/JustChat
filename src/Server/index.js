@@ -521,6 +521,15 @@ function isUserOnline(userId) {
   return false;
 }
 
+function isUserOnline(userId) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.user?.id === userId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isUserInRoom(userId, roomId) {
   for (const client of wss.clients) {
     if (client.readyState === WebSocket.OPEN && client.user?.id === userId && client.roomId === roomId) {
@@ -558,27 +567,6 @@ function getRoomUsersCount(roomId) {
   return count;
 }
 
-function getRoomParticipants(roomId) {
-  const users = [];
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN && client.roomId === roomId && client.user) {
-      users.push({
-        id: client.user.id,
-        username: client.user.username,
-        avatar: client.user.avatar_path
-      });
-    }
-  }
-  return users;
-}
-
-function broadcastRoomParticipants(roomId) {
-  broadcastToRoom(roomId, {
-    type: 'room_users',
-    users: getRoomParticipants(roomId)
-  });
-}
-
 function broadcastRoomsList() {
   const rooms = roomRepo.getAllRooms().map((room) => ({
     ...room,
@@ -598,21 +586,6 @@ function broadcastToRoom(roomId, payload) {
   }
 }
 
-function destroyRoomCompletely(roomId, reasonText) {
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN && client.roomId === roomId) {
-      client.roomId = null;
-      sendJson(client, { type: 'room_destroyed', text: reasonText });
-    }
-  }
-
-  roomRepo.deleteRoom(roomId);
-  roomBans.delete(roomId);
-  fs.rm(path.join(ROOM_UPLOADS_DIR, roomId), { recursive: true, force: true }).catch(() => {});
-  broadcastRoomsList();
-  console.log(`🚨 Кімната ${roomId} екстрено знищена адміном`);
-}
-
 function leaveCurrentRoom(ws) {
   const prevRoomId = ws.roomId;
   const username = ws.user?.username;
@@ -623,17 +596,13 @@ function leaveCurrentRoom(ws) {
 
   if (remainingUsers === 0) {
     roomRepo.deleteRoom(prevRoomId);
-    roomBans.delete(prevRoomId);
     fs.rm(path.join(ROOM_UPLOADS_DIR, prevRoomId), { recursive: true, force: true }).catch(() => {});
     console.log(`🗑️ Кімната ${prevRoomId} та її файли видалені з RAM/диску (0 учасників)`);
-  } else {
-    if (username) {
-      broadcastToRoom(prevRoomId, {
-        type: 'system',
-        text: `${username} вийшов із кімнати`
-      });
-    }
-    broadcastRoomParticipants(prevRoomId);
+  } else if (username) {
+    broadcastToRoom(prevRoomId, {
+      type: 'system',
+      text: `${username} вийшов із кімнати`
+    });
   }
 
   broadcastRoomsList();
@@ -682,7 +651,6 @@ wss.on('connection', (ws, req) => {
       const freshUser = userRepo.getUserById(ws.user.id);
       if (freshUser) {
         ws.user = sanitizeUser(freshUser);
-        if (ws.roomId) broadcastRoomParticipants(ws.roomId);
       }
       return;
     }
@@ -694,7 +662,7 @@ wss.on('connection', (ws, req) => {
       const id = `room-${crypto.randomBytes(4).toString('hex')}`;
       const passwordHash = data.password ? hashRoomPassword(String(data.password)) : null;
 
-      roomRepo.createRoom(id, name, ws.user.id, passwordHash);
+      roomRepo.createRoom(id, name, passwordHash);
       broadcastRoomsList();
       return;
     }
@@ -704,11 +672,6 @@ wss.on('connection', (ws, req) => {
       if (!room) {
         sendJson(ws, { type: 'error', scope: 'rooms', text: 'Кімнату не знайдено або її вже видалено' });
         broadcastRoomsList();
-        return;
-      }
-
-      if (roomBans.get(room.id)?.has(ws.user.id)) {
-        sendJson(ws, { type: 'error', scope: 'rooms', text: 'Адмін вигнав тебе з цієї кімнати' });
         return;
       }
 
@@ -737,11 +700,7 @@ wss.on('connection', (ws, req) => {
 
       sendJson(ws, {
         type: 'joined_room',
-        room: {
-          id: room.id,
-          name: room.name,
-          isAdmin: room.creator_id === ws.user.id
-        },
+        room: { id: room.id, name: room.name },
         history
       });
 
@@ -750,58 +709,7 @@ wss.on('connection', (ws, req) => {
         text: `${ws.user.username} приєднався до кімнати`
       });
 
-      broadcastRoomParticipants(room.id);
       broadcastRoomsList();
-      return;
-    }
-
-    // Адмін виганяє користувача з кімнати
-    if (data.type === 'kick_user') {
-      if (!ws.roomId || !ws.user) return;
-      const room = roomRepo.getRoom(ws.roomId);
-      if (!room || room.creator_id !== ws.user.id) return;
-
-      const targetUserId = Number(data.targetUserId);
-      if (!targetUserId || targetUserId === ws.user.id) return;
-
-      let bannedSet = roomBans.get(room.id);
-      if (!bannedSet) {
-        bannedSet = new Set();
-        roomBans.set(room.id, bannedSet);
-      }
-      bannedSet.add(targetUserId);
-
-      let kickedUsername = null;
-      for (const client of wss.clients) {
-        if (client.readyState === WebSocket.OPEN && client.roomId === room.id && client.user?.id === targetUserId) {
-          kickedUsername = client.user.username;
-          client.roomId = null;
-          sendJson(client, {
-            type: 'kicked',
-            text: `Адмін вигнав тебе з кімнати "${room.name}"`
-          });
-        }
-      }
-
-      if (kickedUsername) {
-        broadcastToRoom(room.id, {
-          type: 'system',
-          text: `${kickedUsername} був вигнаний адміном`
-        });
-      }
-
-      broadcastRoomParticipants(room.id);
-      broadcastRoomsList();
-      return;
-    }
-
-    // Екстрене видалення кімнати адміном
-    if (data.type === 'destroy_room') {
-      if (!ws.roomId || !ws.user) return;
-      const room = roomRepo.getRoom(ws.roomId);
-      if (!room || room.creator_id !== ws.user.id) return;
-
-      destroyRoomCompletely(room.id, `Адмін екстрено видалив кімнату "${room.name}"`);
       return;
     }
 
@@ -875,5 +783,5 @@ wss.on('close', () => {
 });
 
 server.listen(PORT, () => {
-  console.log(`🚀 Сервер запущено: http://localhost:${PORT}`);
+  console.log(`Сервер запущено: http://localhost:${PORT}`);
 });

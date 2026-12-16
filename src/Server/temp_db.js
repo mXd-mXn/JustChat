@@ -29,7 +29,7 @@ memoryDb.exec(`
 export const roomRepo = {
   createRoom(id, name, creatorId, passwordHash = null) {
     const stmt = memoryDb.prepare(
-      'INSERT INTO rooms (id, name, creator_id, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
+      'INSERT INTO rooms (id, name, password_hash, created_at) VALUES (?, ?, ?, ?)'
     );
     stmt.run(id, name, creatorId, passwordHash, Date.now());
   },
